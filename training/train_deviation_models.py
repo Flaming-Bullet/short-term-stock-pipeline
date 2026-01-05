@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 from xgboost import XGBRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_squared_error
+from datetime import date
 
 """
 SCRIPT OVERVIEW (for reviewers)
@@ -30,7 +31,7 @@ Why split the data this way:
   explain both regimes, which can blur the signal the deviation score is intended to capture.
 
 Training procedure (mirrors how these models are used later):
-1) Load the precomputed daily deviation-feature datasets (2023+), clip extreme returns,
+1) Load the precomputed daily deviation-feature datasets (2021+), clip extreme returns,
    and select all numeric columns except Date and the target as inputs.
 2) Split the dataset into positive-return rows (buyers_df) and negative-return rows (sellers_df).
 3) For each subset:
@@ -67,6 +68,9 @@ VISUALS_FOLDER = "visuals"
 # Regression target variable
 TARGET = "price_change"
 
+START = date(2021, 1, 1)
+END   = date(2024, 1, 1)   # inclusive (Jan 2024)
+
 # Ensure output directories exist
 os.makedirs("Models", exist_ok=True)
 os.makedirs(VISUALS_FOLDER, exist_ok=True)
@@ -76,17 +80,27 @@ os.makedirs(VISUALS_FOLDER, exist_ok=True)
 # LOAD DATA
 # =========================================================
 
-# Load all CSV files whose filenames begin with a year >= 2023.
+# Load all CSV files whose filenames begin with a year >= 2021.
 # This keeps the training data relatively recent and aligned
 # with the regime the models will be applied to.
-all_files = [
-    f for f in glob.glob(os.path.join(INPUT_FOLDER, "*.csv"))
-    if os.path.basename(f)[:4].isdigit() and int(os.path.basename(f)[:4]) >= 2023
-]
 
-# Combine all deviation-feature CSVs into one dataset
+all_files = []
+for f in glob.glob(os.path.join(INPUT_FOLDER, "*.csv")):
+    base = os.path.basename(f)
+
+    # expects "YYYY-MM-DD..." at start of filename
+    try:
+        d = pd.to_datetime(base[:10], format="%Y-%m-%d").date()
+    except Exception:
+        continue
+
+    if START <= d <= END:
+        all_files.append(f)
+
+all_files = sorted(all_files)
+
 df = pd.concat([pd.read_csv(f) for f in all_files], ignore_index=True)
-
+print(f"Loaded {len(all_files)} files from {START} to {END}")
 
 # =========================================================
 # CLEANING & FEATURE SELECTION

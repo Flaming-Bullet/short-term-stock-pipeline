@@ -62,16 +62,18 @@ os.makedirs(os.path.dirname(PREDICTIONS_OUTPUT), exist_ok=True)
 DATA_FOLDER = "data/raw"
 PREDICTIONS_PATH = PREDICTIONS_OUTPUT
 
-START_DATE = datetime.date(2025, 8, 1)
+START_DATE = datetime.date(2024, 1, 1)
 END_DATE = datetime.date(2025, 12, 16)
 
 INITIAL_CASH = 100_000
 HOLD_DAYS = 5
 TOTAL_SLOTS = HOLD_DAYS * 1  # 5 slots (1 buy/day * 5-day hold)
-BLACKLIST = set()
+BLACKLIST = ("WOLF")
 
 TARGET_SLOT_VALUE = INITIAL_CASH / TOTAL_SLOTS
 ATR_THRESHOLD = 0.015  # 1.5% SPY ATR regime filter
+
+GLOBAL_SCALER_PATH = "Models/GlobalScaler.npz"   
 
 os.makedirs("backtest-results", exist_ok=True)
 
@@ -156,6 +158,8 @@ BUYERS_MODEL = None
 SELLERS_MODEL = None
 spy_df = None
 spy_returns = None  # kept as-is from your script
+SCALER = None
+SCALER_FEATURES = None
 
 # =========================================================
 # FEATURE ENGINEERING (UNCHANGED LOGIC)
@@ -314,7 +318,7 @@ def wrapper(ticker):
 
         df = pd.read_csv(path, parse_dates=["timestamp"])
         df = df[
-            (df['timestamp'] >= pd.Timestamp("2025-06-01")) &
+            (df['timestamp'] >= pd.Timestamp("2023-10-01")) &
             (df['timestamp'] <= pd.Timestamp("2025-12-16"))
         ]
         if df.empty:
@@ -343,8 +347,12 @@ def wrapper(ticker):
 
         # === Model scoring (ensemble scores per row) ===
         df["ticker"] = ticker
+
+        # NEW: scale ALL FINAL_FEATURES before prediction
+        X_scaled = apply_global_scaler_df(df[FINAL_FEATURES], SCALER)
+
         for i, m in enumerate(MODELS):
-            df[f"score_{i}"] = m.predict(df[FINAL_FEATURES])
+            df[f"score_{i}"] = m.predict(X_scaled)
 
         gc.collect()
 
@@ -355,11 +363,103 @@ def wrapper(ticker):
         traceback.print_exc()
         return None
 
+def _npz_get(npz, *names):
+    for n in names:
+        if n in npz.files:
+            return npz[n]
+    return None
+
+def load_global_scaler(path):
+    """
+    Supports common saved formats:
+      - med/mad/c (+ optional feature_names)
+      - median/mad/c
+      - center/scale
+    """
+    npz = np.load(path, allow_pickle=True)
+
+    med = _npz_get(npz, "med", "median", "center")
+    mad = _npz_get(npz, "mad", "mads", "scale")
+    c   = _npz_get(npz, "c", "clip", "tanh_c")
+
+    feat_names = _npz_get(npz, "feature_names", "features", "cols", "columns")
+
+    if med is None or mad is None:
+        raise ValueError(f"Global scaler missing med/mad (or center/scale). Keys={npz.files}")
+
+    med = np.asarray(med, dtype=np.float32).reshape(-1)
+    mad = np.asarray(mad, dtype=np.float32).reshape(-1)
+    if c is None:
+        c = 6.0  # safe default if you used robust_tanh_normalize(c=6.0)
+    else:
+        c = float(np.asarray(c).reshape(-1)[0])
+
+    if feat_names is not None:
+        feat_names = np.asarray(feat_names).astype(str).tolist()
+
+    return {"med": med, "mad": mad, "c": c, "feature_names": feat_names}
+
+def apply_global_scaler_df(X_df, scaler):
+    """
+    Applies robust tanh scaling:
+        z = (x - med) / (mad + eps)
+        z = tanh(z / c) * c
+    If scaler has feature_names, aligns by column name.
+    Otherwise assumes order == FINAL_FEATURES order.
+    """
+    eps = 1e-9
+
+    X = X_df.astype(np.float32, errors="ignore").copy()
+
+    feat_names = scaler.get("feature_names", None)
+    med = scaler["med"]
+    mad = scaler["mad"]
+    c = scaler["c"]
+
+    if feat_names is not None:
+        # align med/mad to the dataframe columns by name
+        if len(feat_names) != len(med) or len(feat_names) != len(mad):
+            raise ValueError("Scaler feature_names length does not match med/mad length")
+
+        med_map = dict(zip(feat_names, med))
+        mad_map = dict(zip(feat_names, mad))
+
+        # only scale columns present in X
+        cols = [col for col in X.columns if col in med_map and col in mad_map]
+        if not cols:
+            raise ValueError("No overlapping columns between scaler and X_df")
+
+        med_vec = np.array([med_map[c_] for c_ in cols], dtype=np.float32)
+        mad_vec = np.array([mad_map[c_] for c_ in cols], dtype=np.float32)
+
+        Z = X[cols].to_numpy(dtype=np.float32)
+        Z = (Z - med_vec) / (mad_vec + eps)
+        Z = np.tanh(Z / c) * c
+        X.loc[:, cols] = Z
+        return X
+
+    # fallback: assume exact order matches
+    if X.shape[1] != len(med) or X.shape[1] != len(mad):
+        raise ValueError(
+            f"Scaler shape mismatch: X has {X.shape[1]} cols, med={len(med)}, mad={len(mad)}. "
+            "Save feature_names in scaler OR ensure FINAL_FEATURES order matches training."
+        )
+
+    Z = X.to_numpy(dtype=np.float32)
+    Z = (Z - med) / (mad + eps)
+    Z = np.tanh(Z / c) * c
+    return pd.DataFrame(Z, columns=X.columns, index=X.index)
+
 # =========================================================
 # WORKER INITIALIZER (LOAD MODELS + SPY CONTEXT ONCE/WORKER)
 # =========================================================
 def init_worker():
     global MODELS, BUYERS_MODEL, SELLERS_MODEL, spy_df, spy_returns
+    global SCALER, SCALER_FEATURES
+
+    # === Load global scaler (NEW) ===
+    SCALER = load_global_scaler(GLOBAL_SCALER_PATH)
+    SCALER_FEATURES = SCALER.get("feature_names", None)
 
     model_paths = [
         "Models/Model_1.pkl",

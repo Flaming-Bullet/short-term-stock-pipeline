@@ -66,7 +66,7 @@ then reused to ensure all trials operate in the same transformed space.
 # CONFIG
 # =========================================================
 DATA_GLOB = "data/features/*.csv"
-SPLIT_DATE = "2025-08-01"
+SPLIT_DATE = "2024-01-01"
 
 os.makedirs("training-results", exist_ok=True)
 os.makedirs("Models", exist_ok=True)  # <-- needed for GlobalScaler.npz + trial models
@@ -168,7 +168,7 @@ def load_and_label(
     files,
     target_col="target",
     drop_cols=("Date", "ticker", "rel"),
-    start_date="2023-01-01",
+    start_date="2021-01-01",
     end_date="2025-12-01"
 ):
     dfs = []
@@ -187,9 +187,9 @@ def load_and_label(
     def label_by_rank(x):
         r = x.rank(ascending=False, method="first")
         y = np.zeros(len(x), dtype=np.int32)
-        y[r <= 10] = 3
-        y[(r > 10) & (r <= 25)] = 2
-        y[(r > 25) & (r <= 50)] = 1
+        y[r <= 10] = 10
+        y[(r > 10) & (r <= 25)] = 5
+        y[(r > 25) & (r <= 50)] = 3
         return y
 
     df_all["label"] = df_all.groupby("Date")[target_col].transform(label_by_rank)
